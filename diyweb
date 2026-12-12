@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -B
+"""DIYWEB single-window launcher."""
+import argparse
+import asyncio
+import os
+import sys
+from config import Profile, init, target, xdg
+
+
+def smoke(browser, uri):
+    from browser import GLib, WK
+    ok = False
+    failed = False
+
+    def error(*_):
+        nonlocal failed
+        failed = True
+        browser.quit()
+        return True
+
+    def ready(web, event):
+        if event != WK.LoadEvent.FINISHED or failed:
+            return
+
+        def done(view, res, *_):
+            nonlocal ok
+            try:
+                ok = view.evaluate_javascript_finish(res).to_boolean()
+            finally:
+                browser.quit()
+
+        web.evaluate_javascript("!!document.querySelector('form input[name=q]')", -1,
+                                None, None, None, done, None)
+
+    browser.web.connect("load-failed", error)
+    browser.web.connect("load-changed", ready)
+    GLib.timeout_add_seconds(25, browser.quit)
+    code = browser.run(uri)
+    print("SearXNG / поле поиска:", "PASS" if ok and not code and not failed else "FAIL")
+    return int(not ok or bool(code) or failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="DIYWEB 0.1 · WPE + SearXNG")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", action="store_true", help="создать недостающие файлы профиля")
+    mode.add_argument("--doctor", action="store_true", help="проверить зависимости и профиль без сети")
+    mode.add_argument("--check", metavar="DOMAIN", help="проверить домен по правилам без сети")
+    mode.add_argument("--doh", metavar="DOMAIN", help="проверить реальный DoH с учётом правил")
+    mode.add_argument("--smoke", action="store_true", help="проверить форму SearXNG через WPE headless")
+    parser.add_argument("address", nargs="*", help="адрес или поисковый запрос")
+    args = parser.parse_args()
+    folder = xdg("CONFIG", ".config")
+    init(folder)
+    if args.init:
+        print(folder)
+        return 0
+    p = Profile(folder)
+    if args.check is not None:
+        print("BLOCK" if p.rules.denied(args.check) else "ALLOW")
+        return 0
+    from network import Gateway, Resolver
+    if args.doh is not None:
+        resolver = Resolver(p)
+        records = asyncio.run(resolver.addresses(args.doh, 443))
+        print("Адреса:", *records, "· запросов DoH:", resolver.stats["queries"])
+        return 0
+    os.environ["WPE_PLATFORM"] = "headless" if args.smoke or args.doctor else "wayland"
+    from browser import Browser, version, gi
+    if args.doctor:
+        import dns
+        gi.require_version("Gtk", "3.0")
+        print("Профиль:", folder)
+        print("Python", sys.version.split()[0], "· PyGObject", gi.__version__, "· dnspython", dns.__version__)
+        print("WPE WebKit", ".".join(map(str, version())), "· GTK 3 typelib OK")
+        print("SearXNG:", p.home, "· DoH:", p.doh.hostname, p.ip)
+        print("Блокировка:", len(p.rules.block), "· исключения:", len(p.rules.allow))
+        print("Wayland:", os.getenv("WAYLAND_DISPLAY", "нет WAYLAND_DISPLAY"))
+        if version() < (2, 54, 0):
+            raise RuntimeError("Обновите WPE WebKit до 2.54 или новее")
+        return 0
+    if not args.smoke:
+        if not os.getenv("WAYLAND_DISPLAY"):
+            raise RuntimeError("Нужен Wayland. В X11 запустите вложенный Weston, см. README.md")
+        gi.require_version("Gtk", "3.0")
+        os.environ["GDK_BACKEND"] = "wayland"
+    uri = target(" ".join(args.address), p.home)
+    with Gateway(p) as gateway:
+        browser = Browser(p, gateway, headless=args.smoke)
+        if args.smoke:
+            return smoke(browser, p.home)
+        print("DIYWEB   Ctrl+L / F6 — адрес    Alt+Home — SearXNG    Ctrl+Q — выход")
+        return browser.run(uri)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, ImportError, RuntimeError) as exc:
+        print(f"DIYWEB: {exc}", file=sys.stderr)
+        sys.exit(1)

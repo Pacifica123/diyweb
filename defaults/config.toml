@@ -1,0 +1,13 @@
+# URL экземпляра SearXNG с корневым путём или префиксом.
+[search]
+base = "http://127.0.0.1:8888/"
+
+[dns]
+# IP задаётся отдельно, чтобы не запрашивать имя DoH-сервера через ОС.
+url = "https://cloudflare-dns.com/dns-query"
+ip = "1.1.1.1"
+ipv6 = true
+
+[browser]
+ephemeral = true
+zoom = 1.0

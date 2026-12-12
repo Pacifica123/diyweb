@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Управляет только собственным локальным экземпляром.
+set -euo pipefail
+engine=docker
+name=diyweb-searxng
+url=http://127.0.0.1:8888/
+label=org.diyweb.pilot
+command -v "$engine" >/dev/null || { echo "Не найден $engine" >&2; exit 1; }
+case "${1:-}" in
+  up|down|logs|status) ;;
+  *) echo "Использование: ./searxng up|down|status|logs"; exit 2 ;;
+esac
+"$engine" info >/dev/null
+existing=0
+if "$engine" container inspect "$name" >/dev/null 2>&1; then
+    existing=1
+    owner=$("$engine" inspect -f '{{index .Config.Labels "org.diyweb.pilot"}}' "$name")
+    [[ "$owner" == "1" ]] || { echo "Имя $name занято чужим контейнером." >&2; exit 1; }
+fi
+if [[ "$1" != up && $existing == 0 ]]; then echo "Контейнер не создан"; exit 1; fi
+case "$1" in
+  up)
+    if (( existing )); then
+      "$engine" start "$name" >/dev/null
+    else
+      "$engine" run -d --name "$name" --label "$label=1" \
+        -p 127.0.0.1:8888:8080 \
+        -e "SEARXNG_BASE_URL=$url" \
+        -v diyweb-search-config:/etc/searxng \
+        -v diyweb-search-cache:/var/cache/searxng \
+        "${DIYWEB_SEARXNG_IMAGE:-docker.io/searxng/searxng:latest}" >/dev/null
+    fi
+    for _ in {1..60}; do
+      if curl --noproxy '*' -fsS --max-time 2 "$url" 2>/dev/null | grep -i 'name="q"' >/dev/null; then
+        echo "SearXNG готов  $url"; exit 0
+      fi
+      sleep 1
+    done
+    echo "SearXNG не ответил. См. ./searxng logs" >&2; exit 1 ;;
+  down) "$engine" stop "$name" ;;
+  logs) "$engine" logs --tail 60 "$name" ;;
+  status) "$engine" inspect -f '{{.State.Status}}' "$name" ;;
+esac
