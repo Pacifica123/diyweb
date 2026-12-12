@@ -41,7 +41,7 @@ def smoke(browser, uri):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DIYWEB 0.1 · WPE + SearXNG")
+    parser = argparse.ArgumentParser(description="DIYWEB 0.2 · WPE + SearXNG")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="создать недостающие файлы профиля")
     mode.add_argument("--doctor", action="store_true", help="проверить зависимости и профиль без сети")
@@ -75,6 +75,7 @@ def main():
         print("WPE WebKit", ".".join(map(str, version())), "· GTK 3 typelib OK")
         print("SearXNG:", p.home, "· DoH:", p.doh.hostname, p.ip)
         print("Блокировка:", len(p.rules.block), "· исключения:", len(p.rules.allow))
+        print("Карусель Ctrl+Tab:", "вкл." if p.previews else "выкл.")
         print("Wayland:", os.getenv("WAYLAND_DISPLAY", "нет WAYLAND_DISPLAY"))
         if version() < (2, 54, 0):
             raise RuntimeError("Обновите WPE WebKit до 2.54 или новее")
@@ -84,12 +85,16 @@ def main():
             raise RuntimeError("Нужен Wayland. В X11 запустите вложенный Weston, см. README.md")
         gi.require_version("Gtk", "3.0")
         os.environ["GDK_BACKEND"] = "wayland"
-    uri = target(" ".join(args.address), p.home)
+    raw = " ".join(args.address).strip()
+    settings = raw.lower() in ("diyweb://config", "diyweb://config/")
+    uri = p.home if settings else target(raw, p.home)
     with Gateway(p) as gateway:
         browser = Browser(p, gateway, headless=args.smoke)
         if args.smoke:
             return smoke(browser, p.home)
-        print("DIYWEB   Ctrl+L / F6 — адрес    Alt+Home — SearXNG    Ctrl+Q — выход")
+        if settings:
+            browser.show_center()
+        print("DIYWEB   Ctrl+L адрес   Ctrl+T вкладка   Ctrl+Tab смена   Ctrl+, настройки   Ctrl+Q выход")
         return browser.run(uri)
 
 

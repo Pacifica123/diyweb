@@ -115,6 +115,9 @@ class Profile:
         self.ip = str(ipaddress.ip_address(cfg["dns"]["ip"]))
         self.ipv6 = cfg["dns"]["ipv6"]
         self.ephemeral = cfg["browser"]["ephemeral"]
+        self.previews = cfg["browser"].get("previews", False)
+        if type(self.previews) is not bool:
+            raise ValueError("browser.previews должен быть true или false")
         self.zoom = cfg["browser"]["zoom"]
         if type(self.ipv6) is not bool or type(self.ephemeral) is not bool:
             raise ValueError("ipv6 и ephemeral должны быть true или false")

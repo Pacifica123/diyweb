@@ -11,3 +11,6 @@ ipv6 = true
 [browser]
 ephemeral = true
 zoom = 1.0
+
+# Карусель Ctrl+Tab. Снимки хранятся только в памяти.
+previews = false
