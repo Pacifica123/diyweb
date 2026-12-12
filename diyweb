@@ -41,18 +41,25 @@ def smoke(browser, uri):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DIYWEB 0.2 · WPE + SearXNG")
+    parser = argparse.ArgumentParser(description="DIYWEB 0.3 · WebKitGTK + SearXNG")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="создать недостающие файлы профиля")
     mode.add_argument("--doctor", action="store_true", help="проверить зависимости и профиль без сети")
     mode.add_argument("--check", metavar="DOMAIN", help="проверить домен по правилам без сети")
     mode.add_argument("--doh", metavar="DOMAIN", help="проверить реальный DoH с учётом правил")
-    mode.add_argument("--smoke", action="store_true", help="проверить форму SearXNG через WPE headless")
+    mode.add_argument("--smoke", action="store_true", help="проверить форму SearXNG через WebKitGTK")
+    mode.add_argument("--reset-ui", action="store_true", help="архивировать UI и вернуть заводскую оболочку")
+    parser.add_argument("--safe-mode", action="store_true", help="игнорировать UI и код из профиля")
     parser.add_argument("address", nargs="*", help="адрес или поисковый запрос")
     args = parser.parse_args()
     folder = xdg("CONFIG", ".config")
+    import studio
+    if args.reset_ui:
+        print("Копия прежнего UI", studio.reset(folder))
+        return 0
     init(folder)
     if args.init:
+        studio.ensure(folder)
         print(folder)
         return 0
     p = Profile(folder)
@@ -65,35 +72,40 @@ def main():
         records = asyncio.run(resolver.addresses(args.doh, 443))
         print("Адреса:", *records, "· запросов DoH:", resolver.stats["queries"])
         return 0
-    os.environ["WPE_PLATFORM"] = "headless" if args.smoke or args.doctor else "wayland"
-    from browser import Browser, version, gi
+    from browser import Browser, version, gi, Gtk
+    import tomlkit
+    import cairo
+    if version() < (2, 54, 0):
+        raise RuntimeError("Обновите WebKitGTK до 2.54 или новее")
     if args.doctor:
         import dns
-        gi.require_version("Gtk", "3.0")
+        from config import DEFAULTS
+        try:
+            if not args.safe_mode:
+                studio.ensure(folder)
+            docs = studio.read(DEFAULTS if args.safe_mode else folder)
+            print("Документы UI:", ", ".join(docs))
+        except (ValueError, OSError) as exc:
+            print("Проверьте UI или --reset-ui:", exc, file=sys.stderr)
         print("Профиль:", folder)
         print("Python", sys.version.split()[0], "· PyGObject", gi.__version__, "· dnspython", dns.__version__)
-        print("WPE WebKit", ".".join(map(str, version())), "· GTK 3 typelib OK")
+        print("WebKitGTK", ".".join(map(str, version())), "· GTK 3 · WebKit2 4.1")
         print("SearXNG:", p.home, "· DoH:", p.doh.hostname, p.ip)
         print("Блокировка:", len(p.rules.block), "· исключения:", len(p.rules.allow))
-        print("Карусель Ctrl+Tab:", "вкл." if p.previews else "выкл.")
-        print("Wayland:", os.getenv("WAYLAND_DISPLAY", "нет WAYLAND_DISPLAY"))
-        if version() < (2, 54, 0):
-            raise RuntimeError("Обновите WPE WebKit до 2.54 или новее")
+        print("Миниатюры:", "вкл." if p.previews else "выкл.")
         return 0
-    if not args.smoke:
-        if not os.getenv("WAYLAND_DISPLAY"):
-            raise RuntimeError("Нужен Wayland. Для X11 см. раздел о Weston в doc/instr.md")
-        gi.require_version("Gtk", "3.0")
-        os.environ["GDK_BACKEND"] = "wayland"
+    if not Gtk.init_check()[0]:
+        raise RuntimeError("Нужен графический сеанс Wayland или X11")
     raw = " ".join(args.address).strip()
     settings = raw.lower() in ("diyweb://config", "diyweb://config/")
-    uri = p.home if settings else target(raw, p.home)
+    uri = target(raw, p.home) if raw and not settings else None
     with Gateway(p) as gateway:
-        browser = Browser(p, gateway, headless=args.smoke)
+        browser = Browser(p, gateway, safe=args.safe_mode or args.smoke)
         if args.smoke:
             return smoke(browser, p.home)
         if settings:
-            browser.show_center()
+            from gi.repository import GLib
+            GLib.idle_add(browser.show_center)
         print("DIYWEB   Ctrl+L адрес   Ctrl+T вкладка   Ctrl+Tab смена   Ctrl+, настройки   Ctrl+Q выход")
         return browser.run(uri)
 

@@ -1,0 +1,9 @@
+# Код включается вручную по SHA-256. См. doc/ui.md.
+[modules]
+
+[use]
+manager = "standard"
+center = "standard"
+
+# Слот раскладки = зарегистрированная фабрика.
+[widgets]

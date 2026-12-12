@@ -1,10 +1,10 @@
 """Optional SearXNG integration. Uses its built-in 'random uuid' answerer."""
-import os
+
 from pathlib import Path
 import re
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-os.environ["WPE_PLATFORM"] = "headless"
+
 from browser import Browser, GLib, WK
 from config import Profile, xdg, target
 from network import Gateway
@@ -28,7 +28,7 @@ def loaded(web, event):
 
 
 with Gateway(p) as g:
-    browser = Browser(p, g, headless=True)
+    browser = Browser(p, g, safe=True)
     browser.web.connect("load-changed", loaded)
     GLib.timeout_add_seconds(25, browser.quit)
     code = browser.run(target("random uuid", p.home))

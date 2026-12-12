@@ -1,31 +1,23 @@
-"""One WPEPlatform toplevel, one WebView per tab, one shared network session."""
+"""One GTK window, tab manager and WebKitGTK adapter. Private WebViews stay here."""
 from collections import deque
+from functools import partial
 import signal
 import sys
 from urllib.parse import urlsplit
 import gi
 
-gi.require_version("WPEWebKit", "2.0")
-gi.require_version("WPEPlatform", "2.0")
-from gi.repository import GLib, WPEPlatform as P, WPEWebKit as WK
-
-from config import xdg, checked_url, target
+gi.require_version("WebKit2", "4.1")
+from ui import Gtk, Gdk, GLib, style, text, box, add
+from gi.repository import WebKit2 as WK
+from config import DEFAULTS, checked_url, target, xdg
+from model import Registry, Port, State, Tab
+from panel import Shell, standard
 from previews import Previews
-
-MAX_HISTORY_BYTES = 1024 * 1024
-MAX_CLOSED = 8
+import studio
 
 
 def version():
     return WK.get_major_version(), WK.get_minor_version(), WK.get_micro_version()
-
-
-def host(web):
-    return urlsplit(web.get_uri() or "").hostname or "DIYWEB"
-
-
-def label(web):
-    return " ".join((web.get_title() or host(web)).split())[:160]
 
 
 def safe_link(uri):
@@ -36,192 +28,291 @@ def safe_link(uri):
         return False
 
 
+def context(profile, gateway):
+    if profile.ephemeral:
+        data = WK.WebsiteDataManager.new_ephemeral()
+    else:
+        data = WK.WebsiteDataManager(base_data_directory=str(xdg("DATA", ".local/share") / "gtk"),
+                                     base_cache_directory=str(xdg("CACHE", ".cache") / "gtk"))
+    proxy = WK.NetworkProxySettings.new(gateway.url, None)
+    data.set_network_proxy_settings(WK.NetworkProxyMode.CUSTOM, proxy)
+    ctx = WK.WebContext.new_with_website_data_manager(data)
+    ctx.set_sandbox_enabled(True)
+    if not ctx.get_sandbox_enabled():
+        raise RuntimeError("WebKitGTK не включил песочницу страниц")
+    return ctx
+
+
 class Browser:
-    def __init__(self, profile, gateway, headless=False):
-        self.p = profile
-        self.gateway = gateway
+    def __init__(self, profile, gateway, safe=False):
+        self.p, self.gateway = profile, gateway
         self.loop = GLib.MainLoop()
-        self.headless = headless
-        self.panel = self.center = self.carousel = None
         self.exit_code = 0
-        self.tabs = []
-        self.closed = deque(maxlen=MAX_CLOSED)
-        self.hooks = {}
-        self.hover = None
-        self.middle = False
-        self.web = self.top = None
+        self.closed = deque(maxlen=8)
         self.previews = Previews(self)
-        if version() < (2, 54, 0):
-            raise RuntimeError("Нужен WPE WebKit ≥ 2.54 с WPEPlatform")
-        if profile.ephemeral:
-            self.session = WK.NetworkSession.new_ephemeral()
-        else:
-            self.session = WK.NetworkSession.new(str(xdg("DATA", ".local/share")),
-                                                 str(xdg("CACHE", ".cache")))
-        proxy = WK.NetworkProxySettings.new(gateway.url, None)
-        self.session.set_proxy_settings(WK.NetworkProxyMode.CUSTOM, proxy)
+        self.ctx = context(profile, gateway)
+        self.warning = ""
+        self.center = self.shell = None
+        try:
+            self.bootstrap(safe)
+        except Exception as exc:
+            if safe:
+                raise
+            if self.shell:
+                self.shell.win.destroy()
+            self.previews.clear()
+            self.warning = f"Ошибка UI · {exc} · загружены заводские настройки. См. --reset-ui"
+            print(self.warning, file=sys.stderr)
+            self.bootstrap(True)
+
+    def bootstrap(self, safe):
+        from center import Center, Settings
+        self.safe = safe
+        reg = self.registry = Registry()
+        standard(reg)
+        reg.centers["standard"] = Center
+        folder = DEFAULTS if safe else self.p.folder
+        if not safe:
+            studio.ensure(folder)
+        use = studio.composition(folder, reg)
+        self.manager = reg.managers[use["manager"]]()
+        self.center_factory = reg.centers[use["center"]]
+        self.pages = Gtk.Stack()
+        self.pages.set_homogeneous(False)
+        self.views = {}
+        self.starts = {}
+        self.shell = None
+        self.settings = Settings(self.p, self.previews, self.apply_design, reg, safe)
+        self.design = self.settings.design(self.settings.applied)
+        actions = {
+            "new": self.new_tab, "close": self.close_tab, "focus": self.activate,
+            "reopen": self.reopen, "next": partial(self.cycle, 1),
+            "previous": partial(self.cycle, -1), "commit": self.commit, "cancel": self.cancel,
+            "back": lambda: self.web.go_back(), "forward": lambda: self.web.go_forward(),
+            "reload": lambda: self.web.reload(), "home": lambda: self.load(self.p.home),
+            "navigate": self.navigate, "stop": self.stop, "quit": self.quit,
+            "address": lambda: self.shell.focus(), "center": self.show_center,
+            "stats": lambda: self.gateway.resolver.stats.copy(),
+            "refresh.shot": lambda: self.previews.schedule(self.web),
+            "shot": lambda uid: self.previews.cache.get(self.views.get(uid)),
+            "zoom.in": partial(self.zoom, .1), "zoom.out": partial(self.zoom, -.1),
+            "zoom.reset": partial(self.zoom, 0)
+        }
+        actions.update({f"tab.{i}": partial(self.by_number, i) for i in range(1, 10)})
+        self.port = Port(actions, self.snapshot)
+        for name, fn in reg.actions.items():
+            if name in actions:
+                raise ValueError(f"Команда занята · {name}")
+            actions[name] = partial(fn, self.port)
         self.new_tab(load=False)
+        self.shell = Shell(self.port, reg.widgets, self.pages)
+        self.apply_design(self.design)
+
+    def apply_design(self, design):
+        self.shell.render(design)
+        self.design = design
+        self.port.publish()
 
     @property
-    def view(self):
-        return self.web.get_wpe_view()
+    def web(self):
+        return self.views[self.manager.active]
 
-    def make_view(self):
+    def snapshot(self):
+        tabs = []
+        for uid in self.manager.ids:
+            web = self.views[uid]
+            uri = web.get_uri() or ""
+            title = web.get_title() or ("SearXNG" if uid in self.starts else "Новая вкладка")
+            if uri and not web.get_title() and safe_link(uri):
+                title = urlsplit(uri).hostname
+            tabs.append(Tab(uid, " ".join(title.split())[:160], uri))
+        return State(tuple(tabs), self.manager.active, self.manager.selected, self.manager.sequence,
+                     self.web.can_go_back(), self.web.can_go_forward())
+
+    def changed(self, web, *_):
+        if web in self.views.values():
+            self.port.publish()
+
+    def make_view(self, uid):
         settings = WK.Settings(enable_webrtc=False, enable_media_stream=False,
                                javascript_can_open_windows_automatically=False)
-        opts = dict(network_session=self.session, settings=settings)
-        if self.top is None:
-            web = WK.WebView(**opts)
-            self.top = web.get_wpe_view().get_toplevel()
-            if not self.headless:
-                self.top.resize(1200, 800)
-        else:
-            display = self.web.get_display()
-            prefs = display.get_settings()
-            key = P.SETTING_CREATE_VIEWS_WITH_A_TOPLEVEL
-            original = prefs.get_boolean(key)
-            try:
-                prefs.set_boolean(key, False, P.SettingsSource.APPLICATION)
-                web = WK.WebView(display=display, **opts)
-            finally:
-                prefs.set_boolean(key, original, P.SettingsSource.APPLICATION)
-            view = web.get_wpe_view()
-            view.set_visible(False)
-            if view.get_toplevel() is not None:
-                view.set_toplevel(None)
+        web = WK.WebView(web_context=self.ctx, settings=settings)
         web.set_zoom_level(self.p.zoom)
-        view = web.get_wpe_view()
-        self.hooks[web] = [(obj, obj.connect(sig, fn)) for obj, sig, fn in [
-            (view, "closed", self.quit), (view, "event", self.on_event),
-            (web, "close", self.close_tab), (web, "notify::title", self.title),
-            (web, "notify::uri", self.title), (web, "decide-policy", self.policy),
-            (web, "mouse-target-changed", self.mouse_target),
-            (web, "load-changed", self.loaded), (web, "load-failed", self.failed),
-            (web, "web-process-terminated", self.crash), (web, "permission-request", self.deny)]]
+        web.set_background_color(Gdk.RGBA(.11, .14, .17, 1))
+        for sig, fn in (("close", lambda *_: self.close_tab(uid)),
+                        ("notify::title", self.changed), ("notify::uri", self.changed),
+                        ("decide-policy", self.policy), ("load-changed", self.loaded),
+                        ("load-failed", self.failed), ("web-process-terminated", self.crash),
+                        ("permission-request", self.deny)):
+            web.connect(sig, fn)
         return web
 
-    def new_tab(self, uri=None, background=False, load=True):
-        self.cancel_cycle()
-        web = self.make_view()
-        self.tabs.append(web)
-        if not background or not self.web:
-            self.activate(web)
+    def start_page(self, uid):
+        page = style(box(True, 0), "start")
+        col = box(True, 18, 18)
+        col.set_halign(Gtk.Align.CENTER)
+        col.set_valign(Gtk.Align.CENTER)
+        add(page, col, True)
+        title = add(col, text("SearXNG", "hero"))
+        title.set_xalign(.5)
+        entry = add(col, Gtk.Entry(placeholder_text="Поисковый запрос", width_chars=56))
+        entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "edit-find-symbolic")
+        entry.connect("activate", lambda obj: self.port.send("navigate", "? " + obj.get_text()))
+        entry.connect("icon-release", lambda obj, *_: obj.activate())
+        self.starts[uid] = page
+        self.pages.add_named(page, "start-" + str(uid))
+        page.show_all()
+
+    def new_tab(self, uri=None, background=False, load=True, index=None):
+        uid = self.manager.add(background, index)
+        web = self.views[uid] = self.make_view(uid)
+        self.pages.add_named(web, str(uid))
+        web.show()
         if load:
-            web.load_uri(uri or self.p.home)
-        self.title()
+            self.initial(uri, uid)
+        self.sync(not background)
         return web
 
-    def activate(self, web):
-        if web not in self.tabs or web == self.web:
-            return
-        if self.web:
-            self.view.set_visible(False)
-            self.view.set_toplevel(None)
-        self.web = web
-        self.hover = None
-        self.middle = False
-        if self.view.get_toplevel() != self.top:
-            self.view.set_toplevel(self.top)
-        self.view.set_visible(True)
-        self.title()
-        self.previews.schedule(web)
+    def initial(self, uri, uid):
+        mode = self.design.behavior["new_tab"]
+        if not uri and mode == "start":
+            self.start_page(uid)
+        else:
+            self.views[uid].load_uri(uri or ("about:blank" if mode == "blank" else self.p.home))
 
-    def close_tab(self, web=None, remember=True):
-        if web is None:
-            web = self.web
-        if web not in self.tabs:
+    def load(self, uri):
+        start = self.starts.pop(self.manager.active, None)
+        if start:
+            start.destroy()
+        self.web.load_uri(uri)
+        self.sync()
+
+    def navigate(self, raw):
+        if raw.strip().lower() in ("diyweb://config", "diyweb://config/"):
+            self.show_center()
+        else:
+            self.load(target(raw, self.p.home))
+
+    def sync(self, focus=True):
+        page = self.starts.get(self.manager.active, self.web)
+        self.pages.set_visible_child(page)
+        if focus:
+            if self.shell:
+                self.shell.quick.hide()
+            if page == self.web:
+                self.web.grab_focus()
+            else:
+                page.child_focus(Gtk.DirectionType.TAB_FORWARD)
+        self.port.publish()
+        self.previews.schedule(self.web)
+
+    def stop(self):
+        if self.shell.win.get_focus() == self.web:
+            self.web.stop_loading()
+        self.sync()
+
+    def activate(self, uid):
+        self.manager.focus(uid)
+        self.sync()
+
+    def by_number(self, num):
+        ids = self.manager.ids
+        if num == 9 or num <= len(ids):
+            self.activate(ids[-1 if num == 9 else num - 1])
+
+    def cycle(self, step, held=False):
+        behavior = self.design.behavior
+        self.manager.move(step, behavior["order"])
+        if held and behavior["carousel"]:
+            self.port.publish()
+        else:
+            self.commit()
+
+    def commit(self):
+        if self.manager.selected is not None:
+            self.manager.commit()
+            self.sync()
+
+    def cancel(self):
+        if self.manager.selected is not None:
+            self.manager.cancel()
+            self.port.publish()
+        return False
+
+    def close_tab(self, uid=None, remember=True):
+        uid = uid or self.manager.active
+        if uid not in self.views:
             return
-        self.cancel_cycle()
-        idx = self.tabs.index(web)
+        if len(self.views) == 1:
+            return self.quit()
+        web = self.views[uid]
         uri = web.get_uri()
-        if remember and safe_link(uri):
+        if remember:
             data = None
-            try:
-                blob = web.get_session_state().serialize()
-                if blob.get_size() <= MAX_HISTORY_BYTES:
-                    data = blob
-            except (GLib.Error, ValueError, AttributeError):
-                pass
-            self.closed.append((idx, uri, data, web.get_zoom_level()))
-        if len(self.tabs) == 1:
-            self.quit()
-            return
-        if web == self.web:
-            self.activate(self.tabs[idx + 1] if idx + 1 < len(self.tabs) else self.tabs[idx - 1])
-        self.tabs.remove(web)
-        if self.panel and self.panel.win.get_visible():
-            self.panel.refresh()
+            if safe_link(uri):
+                try:
+                    blob = web.get_session_state().serialize()
+                    if blob.get_size() <= 1024 * 1024:
+                        data = blob
+                except (GLib.Error, ValueError, AttributeError):
+                    pass
+            self.closed.append((self.manager.ids.index(uid), uri if safe_link(uri) else None,
+                                data, web.get_zoom_level()))
+        self.manager.remove(uid)
+        self.views.pop(uid)
+        if uid in self.starts:
+            self.starts.pop(uid).destroy()
         self.previews.drop(web)
-        for obj, ident in self.hooks.pop(web):
-            obj.disconnect(ident)
+        self.sync()
         web.stop_loading()
-        self.title()
+        web.destroy()
 
     def reopen(self):
         if not self.closed:
             return
         idx, uri, data, zoom = self.closed.pop()
-        web = self.new_tab(load=False)
-        self.tabs.insert(idx, self.tabs.pop())
+        web = self.new_tab(load=False, index=idx)
         web.set_zoom_level(zoom)
-        self.title()
         if data:
             try:
-                state = WK.WebViewSessionState.new(data)
-                web.restore_session_state(state)
+                web.restore_session_state(WK.WebViewSessionState.new(data))
                 item = web.get_back_forward_list().get_current_item()
                 if item and safe_link(item.get_uri()):
                     web.go_to_back_forward_list_item(item)
                     return
             except (GLib.Error, TypeError, ValueError):
                 pass
-        web.load_uri(uri)
+        self.initial(uri, self.manager.active)
+        self.sync()
 
-    def title(self, web=None, *_):
-        if not self.headless and self.web and (web is None or web == self.web):
-            idx = self.tabs.index(self.web) + 1
-            self.top.set_title(f"[{idx}/{len(self.tabs)}]  {host(self.web)}   ·   DIYWEB   /   Ctrl+L")
+    def zoom(self, step):
+        zoom = self.web.get_zoom_level() + step if step else self.p.zoom
+        self.web.set_zoom_level(max(.5, min(3., round(zoom, 2))))
 
     def loaded(self, web, event):
         if event == WK.LoadEvent.STARTED:
             self.previews.drop(web)
-            if web == self.web:
-                self.hover = None
         elif event == WK.LoadEvent.FINISHED:
             self.previews.schedule(web)
-
-    def quit(self, *_):
-        self.cancel_cycle()
-        self.previews.clear()
-        self.loop.quit()
-        return False
-
-    def crash(self, web, reason):
-        print("WPE завершил процесс страницы:", reason, file=sys.stderr)
-        if len(self.tabs) == 1:
-            self.exit_code = 1
-        self.close_tab(web, remember=False)
-
-    def failed(self, web, event, uri, error):
-        if error.matches(WK.network_error_quark(), WK.NetworkError.CANCELLED):
-            return True
-        msg = ("SearXNG недоступен. Проверьте SearXNG в Control Center или запустите diyweb-search up" if uri == self.p.home
-               else "Страница недоступна. Проверьте адрес, сеть, DoH и правила.")
-        print(msg, file=sys.stderr)
-        if not self.headless and web == self.web:
-            def report():
-                if web == self.web and not (self.center and self.center.win.get_visible()):
-                    self.show_panel(msg, uri)
-            GLib.idle_add(report)
-        return False
+        self.changed(web)
 
     def deny(self, web, request):
         request.deny()
         return True
 
-    def mouse_target(self, web, hit, mods):
-        if web == self.web:
-            self.hover = hit.get_link_uri() if hit.context_is_link() else None
+    def crash(self, web, reason):
+        print("WebKit завершил процесс страницы:", reason, file=sys.stderr)
+        if len(self.views) == 1:
+            self.exit_code = 1
+        for uid, view in list(self.views.items()):
+            if view == web:
+                self.close_tab(uid, remember=False)
+
+    def failed(self, web, event, uri, error):
+        if error.matches(WK.network_error_quark(), WK.NetworkError.CANCELLED):
+            return True
+        print("Ошибка загрузки. Проверьте сеть, фильтры или diyweb-search status.", file=sys.stderr)
+        return False
 
     def policy(self, web, decision, kind):
         if kind not in (WK.PolicyDecisionType.NAVIGATION_ACTION, WK.PolicyDecisionType.NEW_WINDOW_ACTION):
@@ -232,121 +323,31 @@ class Browser:
             decision.ignore()
             return True
         middle = action.get_mouse_button() == 2
-        if middle or kind == WK.PolicyDecisionType.NEW_WINDOW_ACTION:
+        modified = action.get_modifiers() & Gdk.ModifierType.CONTROL_MASK
+        if middle or modified or kind == WK.PolicyDecisionType.NEW_WINDOW_ACTION:
             user = action.is_user_gesture()
             decision.ignore()
             if web == self.web and user and safe_link(uri):
                 def open_link():
-                    if web in self.tabs:
-                        self.new_tab(uri, background=middle)
+                    if web in self.views.values():
+                        self.new_tab(uri, background=bool(middle or modified))
                 GLib.idle_add(open_link)
             return True
         return False
 
-    def zoom(self, step):
-        z = self.web.get_zoom_level() + step if step else self.p.zoom
-        self.web.set_zoom_level(max(0.5, min(3.0, round(z, 2))))
+    def show_center(self, section=None):
+        if not self.center:
+            self.center = self.center_factory(self.port, self.settings)
+            self.center.win.set_transient_for(self.shell.win)
+        self.center.show(section)
 
-    def home(self):
-        self.web.load_uri(self.p.home)
-
-    def navigate(self, raw):
-        if raw.strip().lower() in ("diyweb://config", "diyweb://config/"):
-            self.show_center()
-        else:
-            self.web.load_uri(target(raw, self.p.home))
-
-    def cancel_cycle(self):
-        if self.carousel:
-            self.carousel.finish(False)
-
-    def cycle(self, step):
-        if len(self.tabs) < 2:
-            return
-        if self.p.previews and not self.headless:
-            if not self.carousel:
-                from panel import Carousel
-                self.carousel = Carousel(self)
-            self.carousel.move(step)
-        else:
-            self.activate(self.tabs[(self.tabs.index(self.web) + step) % len(self.tabs)])
-
-    def on_event(self, view, event):
-        if view != self.view:
-            return False
-        kind = event.get_event_type()
-        if kind == P.EventType.POINTER_LEAVE:
-            self.hover = None
-        if kind in (P.EventType.POINTER_DOWN, P.EventType.POINTER_UP) and event.pointer_button_get_button() == 2:
-            if kind == P.EventType.POINTER_DOWN and safe_link(self.hover):
-                self.middle = True
-                self.new_tab(self.hover, background=True)
-                return True
-            if kind == P.EventType.POINTER_UP and self.middle:
-                self.middle = False
-                return True
-        if kind not in (P.EventType.KEYBOARD_KEY_DOWN, P.EventType.KEYBOARD_KEY_UP):
-            return False
-        key = event.keyboard_get_keyval()
-        if kind == P.EventType.KEYBOARD_KEY_UP:
-            if self.carousel and key in (P.KEY_Control_L, P.KEY_Control_R):
-                self.carousel.finish(True)
-            return False
-        mods = event.get_modifiers()
-        shift = bool(mods & P.Modifiers.KEYBOARD_SHIFT)
-        ctrl = bool(mods & P.Modifiers.KEYBOARD_CONTROL)
-        if ctrl and key in (P.KEY_Tab, P.KEY_ISO_Left_Tab):
-            self.cycle(-1 if shift or key == P.KEY_ISO_Left_Tab else 1)
-            return True
-        if self.carousel and self.carousel.selected is not None:
-            return self.carousel.key(key)
-        if ctrl:
-            if ord("A") <= key <= ord("Z"):
-                key += 32
-            if key in (ord("t"), 0x06C5, 0x06E5):
-                action = self.reopen if shift else self.new_tab
-            elif ord("1") <= key <= ord("9"):
-                idx = key - ord("1")
-                if idx == 8:
-                    idx = len(self.tabs) - 1
-                if idx < len(self.tabs):
-                    self.activate(self.tabs[idx])
-                return True
-            else:
-                action = {ord("l"): self.show_panel, ord("r"): self.web.reload,
-                          ord("q"): self.quit, ord("w"): self.close_tab,
-                          ord(","): self.show_center, 0x06C2: self.show_center,
-                          ord("+"): lambda: self.zoom(.1), ord("="): lambda: self.zoom(.1),
-                          ord("-"): lambda: self.zoom(-.1), ord("0"): lambda: self.zoom(0),
-                          0x06C4: self.show_panel, 0x06CB: self.web.reload,
-                          0x06CA: self.quit, 0x06C3: self.close_tab}.get(key)
-        elif mods & P.Modifiers.KEYBOARD_ALT:
-            action = {P.KEY_Left: self.web.go_back, P.KEY_Right: self.web.go_forward,
-                      P.KEY_Home: self.home}.get(key)
-        else:
-            action = {P.KEY_F5: self.web.reload, P.KEY_F6: self.show_panel,
-                      P.KEY_Escape: self.web.stop_loading}.get(key)
-        if not action:
-            return False
-        action()
-        return True
-
-    def show_panel(self, message="", uri=None):
-        if not self.headless:
-            if not self.panel:
-                from panel import Panel
-                self.panel = Panel(self)
-            self.panel.show(message, uri)
+    def quit(self, *_):
+        self.cancel()
+        self.previews.clear()
+        self.loop.quit()
         return False
 
-    def show_center(self):
-        if not self.headless:
-            if not self.center:
-                from center import Center
-                self.center = Center(self)
-            self.center.show()
-
-    def run(self, uri):
+    def run(self, uri=None):
         def check_gateway():
             if self.gateway.thread.is_alive():
                 return True
@@ -356,7 +357,14 @@ class Browser:
         GLib.timeout_add_seconds(1, check_gateway)
         for sig in (signal.SIGINT, signal.SIGTERM):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.quit)
-        self.web.load_uri(uri)
+        self.initial(uri, self.manager.active)
+        self.shell.win.show_all()
+        self.sync()
+        if self.warning:
+            dialog = Gtk.MessageDialog(transient_for=self.shell.win, buttons=Gtk.ButtonsType.OK,
+                                       message_type=Gtk.MessageType.WARNING, text=self.warning)
+            dialog.connect("response", lambda obj, *_: obj.destroy())
+            dialog.show()
         self.loop.run()
         self.web.stop_loading()
         return self.exit_code

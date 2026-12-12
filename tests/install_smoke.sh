@@ -15,7 +15,12 @@ test -x "$app"
 test -x "$HOME/.local/bin/diyweb-search"
 test -s "$XDG_DATA_HOME/applications/diyweb.desktop"
 test "$("$app" --check pixel.doubleclick.net)" = BLOCK
+ui="$XDG_CONFIG_HOME/diyweb/ui"
+test -f "$ui/presets/Classic.toml"
+printf '\n# local layout\n' >> "$ui/layout.toml"
+cp "$ui/layout.toml" "$HOME/expected"
 printf 'pixel.doubleclick.net\n' > "$XDG_CONFIG_HOME/diyweb/allow.txt"
 sh "$src/install.sh" --no-deps --no-search --no-launch
 test "$("$app" --check pixel.doubleclick.net)" = ALLOW
+cmp "$ui/layout.toml" "$HOME/expected"
 echo "PASS · установка, ярлык, запуск вне проекта, сохранность правил"

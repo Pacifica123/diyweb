@@ -1,0 +1,3 @@
+order = "mru"          # mru | linear
+carousel = true        # подтверждение по отпусканию Ctrl
+new_tab = "start"      # start | home | blank

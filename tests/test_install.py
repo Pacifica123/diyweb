@@ -146,7 +146,7 @@ sys.exit(int(os.environ.get("APP_FAIL", 0)))
         self.assertNotIn("docker start", self.log.read_text())
 
     def test_missing_packages_request_only_missing(self):
-        self.stub("pacman", 'test "$2" != wpewebkit')
+        self.stub("pacman", 'test "$2" != webkit2gtk-4.1')
         self.invoke("--no-search", fail=True)
-        self.assertEqual(self.log.read_text().strip(), "sudo pacman -S --needed wpewebkit")
+        self.assertEqual(self.log.read_text().strip(), "sudo pacman -S --needed webkit2gtk-4.1")
         self.assertFalse(self.menu.exists())

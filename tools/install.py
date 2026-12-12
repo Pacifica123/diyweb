@@ -16,6 +16,10 @@ SRC = Path(__file__).resolve().parents[1]
 APP_FILES = (
     "diyweb", "searxng", "browser.py", "center.py", "config.py", "network.py",
     "panel.py", "prefs.py", "previews.py", "ui.py",
+    "model.py", "studio.py", "defaults/composition.toml",
+    "defaults/ui/layout.toml", "defaults/ui/behavior.toml", "defaults/ui/theme.css",
+    "defaults/ui/keymap.toml", "defaults/ui/presets/Classic.toml", "defaults/ui/presets/Compact.toml",
+    "defaults/ui/presets/Vertical.toml", "defaults/ui/presets/Zen.toml",
     "defaults/config.toml", "defaults/allow.txt", "defaults/block.txt",
 )
 OWNED = "X-DIYWEB-Managed=true"
@@ -175,7 +179,7 @@ def prune(root, keep):
             continue
         try:
             if (not (path / "defaults").is_symlink() and
-                    {str(f.relative_to(path)) for f in path.rglob("*")} == {*APP_FILES, "defaults"}
+                    {str(f.relative_to(path)) for f in path.rglob("*")} == {*APP_FILES, "defaults", "defaults/ui", "defaults/ui/presets"}
                     and fingerprint(path) == path.name):
                 shutil.rmtree(path)
         except (OSError, RuntimeError) as err:
@@ -236,9 +240,9 @@ def main():
         raise RuntimeError("Запуск от root не поддерживается.")
     exe = install(args)
     if not args.no_launch:
-        if os.getenv("WAYLAND_DISPLAY"):
+        if os.getenv("WAYLAND_DISPLAY") or os.getenv("DISPLAY"):
             os.execv(exe, [str(exe)])
-        print("Нет дисплея Wayland. Запустите DIYWEB из меню графического сеанса.")
+        print("Нет графического дисплея. Запустите DIYWEB из меню графического сеанса.")
 
 
 if __name__ == "__main__":

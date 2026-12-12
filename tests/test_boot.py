@@ -45,3 +45,16 @@ class BootTest(unittest.TestCase):
         (self.cfg_dir / "allow.txt").write_text("img.ads.test\n", encoding="utf-8")
         self.assertEqual(self.cli("--check", "img.ads.test"), "ALLOW")
         self.assertEqual(self.cli("--check", "ads.test"), "BLOCK")
+
+    def test_reset_does_not_import_custom_code_or_read_network(self):
+        self.cli("--init")
+        config = self.cfg_dir / "config.toml"
+        config.write_text("invalid policy")
+        (self.cfg_dir / "composition.toml").write_text("invalid components")
+        (self.cfg_dir / "ui/layout.toml").write_text("invalid UI")
+        self.cli("--reset-ui")
+        self.assertEqual(config.read_text(), "invalid policy")
+        self.assertEqual((self.cfg_dir / "ui/layout.toml").read_bytes(),
+                         (APP_DIR / "defaults/ui/layout.toml").read_bytes())
+        backup = next(self.cfg_dir.glob("ui-backup-*"))
+        self.assertEqual((backup / "composition.toml").read_text(), "invalid components")

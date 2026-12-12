@@ -1,0 +1,8 @@
+# Ряды сверху и снизу, колонки по бокам. Центр занимает WebView.
+top = []
+left = []
+right = []
+bottom = []
+gap = 4
+pad = 5
+sections = ["layout", "components", "theme", "keys", "behavior", "net", "rules", "session", "stats"]

@@ -24,7 +24,7 @@ fi
 if [ "$deps" = 1 ] && command -v pacman >/dev/null 2>&1; then
     # Keep package database and OS upgrade policy under the user's control.
     need=""
-    for pkg in python wpewebkit python-gobject python-dnspython gtk3 glib-networking ca-certificates openssl; do
+    for pkg in python webkit2gtk-4.1 python-cairo python-tomlkit python-gobject python-dnspython gtk3 glib-networking ca-certificates openssl; do
         if ! pacman -Q "$pkg" >/dev/null 2>&1; then
             need="$need $pkg"
         fi

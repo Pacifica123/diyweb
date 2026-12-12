@@ -1,10 +1,9 @@
 """Bounded in-memory snapshots. Nothing runs periodically."""
 from collections import OrderedDict
-import sys
 import gi
 gi.require_version("GdkPixbuf", "2.0")
-gi.require_version("WPEWebKit", "2.0")
-from gi.repository import GdkPixbuf as Pix, Gio, GLib, WPEWebKit as WK
+gi.require_version("WebKit2", "4.1")
+from gi.repository import GdkPixbuf as Pix, Gdk, Gio, GLib, WebKit2 as WK
 
 MAX_SHOTS = 12
 MAX_PIXELS = 4_000_000
@@ -16,15 +15,8 @@ def shrink(image):
     if not w or not h or w * h > MAX_PIXELS:
         return None
     scale = min(WIDTH / w, HEIGHT / h, 1)
-    # Native premultiplied BGRA on little endian. Swap channels after scaling.
-    buf = Pix.Pixbuf.new_from_bytes(image.as_bytes(), Pix.Colorspace.RGB, True,
-                                     8, w, h, image.get_stride())
-    small = buf.scale_simple(max(1, int(w * scale)), max(1, int(h * scale)), Pix.InterpType.BILINEAR)
-    pixels = bytearray(small.get_pixels())
-    pixels[0::4], pixels[2::4] = pixels[2::4], pixels[0::4]
-    return Pix.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(pixels)), Pix.Colorspace.RGB,
-                                      True, 8, small.get_width(), small.get_height(),
-                                      small.get_rowstride())
+    buf = Gdk.pixbuf_get_from_surface(image, 0, 0, w, h)
+    return buf.scale_simple(max(1, int(w * scale)), max(1, int(h * scale)), Pix.InterpType.BILINEAR)
 
 
 class Previews:
@@ -48,7 +40,7 @@ class Previews:
         self.cache.clear()
 
     def schedule(self, web):
-        if not self.b.p.previews or web != self.b.web or sys.byteorder != "little":
+        if not self.b.p.previews or web != self.b.web:
             return
         if self.timer:
             GLib.source_remove(self.timer)
@@ -63,8 +55,8 @@ class Previews:
         if (web != self.b.web or not self.b.p.previews or self.busy is not None
                 or web.is_loading() or not web.get_uri()):
             return False
-        view = web.get_wpe_view()
-        pixels = view.get_width() * view.get_height() * max(1, view.get_scale()) ** 2
+        view = web
+        pixels = view.get_allocated_width() * view.get_allocated_height() * max(1, view.get_scale_factor()) ** 2
         if not 0 < pixels <= MAX_PIXELS or not view.get_mapped():
             return False
         self.cancel = Gio.Cancellable()
@@ -76,7 +68,7 @@ class Previews:
     def ready(self, web, result, *_):
         try:
             image = web.get_snapshot_finish(result)
-            if (self.cancel.is_cancelled() or web not in self.b.tabs
+            if (self.cancel.is_cancelled() or web not in self.b.views.values()
                     or not self.b.p.previews or not image):
                 return
             shot = shrink(image)
