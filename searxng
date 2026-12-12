@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
 # Управляет только собственным локальным экземпляром.
 set -euo pipefail
-engine=docker
+engine=(docker)
+if [[ "${1:-}" == --system ]]; then
+    shift
+    engine=(sudo /usr/bin/docker --host unix:///var/run/docker.sock)
+fi
 name=diyweb-searxng
 url=http://127.0.0.1:8888/
 label=org.diyweb.pilot
-command -v "$engine" >/dev/null || { echo "Не найден $engine" >&2; exit 1; }
+command -v "${engine[0]}" >/dev/null || { echo "Не найден ${engine[0]}" >&2; exit 1; }
 case "${1:-}" in
   up|down|logs|status) ;;
-  *) echo "Использование: ./searxng up|down|status|logs"; exit 2 ;;
+  *) echo "Использование: ./searxng [--system] up|down|status|logs"; exit 2 ;;
 esac
-"$engine" info >/dev/null
+"${engine[@]}" info >/dev/null
 existing=0
-if "$engine" container inspect "$name" >/dev/null 2>&1; then
+if "${engine[@]}" container inspect "$name" >/dev/null 2>&1; then
     existing=1
-    owner=$("$engine" inspect -f '{{index .Config.Labels "org.diyweb.pilot"}}' "$name")
+    owner=$("${engine[@]}" inspect -f '{{index .Config.Labels "org.diyweb.pilot"}}' "$name")
     [[ "$owner" == "1" ]] || { echo "Имя $name занято чужим контейнером." >&2; exit 1; }
 fi
 if [[ "$1" != up && $existing == 0 ]]; then echo "Контейнер не создан"; exit 1; fi
 case "$1" in
   up)
     if (( existing )); then
-      "$engine" start "$name" >/dev/null
+      "${engine[@]}" start "$name" >/dev/null
     else
-      "$engine" run -d --name "$name" --label "$label=1" \
+      "${engine[@]}" run -d --name "$name" --label "$label=1" \
         -p 127.0.0.1:8888:8080 \
         -e "SEARXNG_BASE_URL=$url" \
         -v diyweb-search-config:/etc/searxng \
@@ -37,7 +41,7 @@ case "$1" in
       sleep 1
     done
     echo "SearXNG не ответил. См. ./searxng logs" >&2; exit 1 ;;
-  down) "$engine" stop "$name" ;;
-  logs) "$engine" logs --tail 60 "$name" ;;
-  status) "$engine" inspect -f '{{.State.Status}}' "$name" ;;
+  down) "${engine[@]}" stop "$name" ;;
+  logs) "${engine[@]}" logs --tail 60 "$name" ;;
+  status) "${engine[@]}" inspect -f '{{.State.Status}}' "$name" ;;
 esac

@@ -82,7 +82,7 @@ def main():
         return 0
     if not args.smoke:
         if not os.getenv("WAYLAND_DISPLAY"):
-            raise RuntimeError("Нужен Wayland. В X11 запустите вложенный Weston, см. README.md")
+            raise RuntimeError("Нужен Wayland. Для X11 см. раздел о Weston в doc/instr.md")
         gi.require_version("Gtk", "3.0")
         os.environ["GDK_BACKEND"] = "wayland"
     raw = " ".join(args.address).strip()

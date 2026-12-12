@@ -205,7 +205,7 @@ class Browser:
     def failed(self, web, event, uri, error):
         if error.matches(WK.network_error_quark(), WK.NetworkError.CANCELLED):
             return True
-        msg = ("SearXNG недоступен. Проверьте ./searxng up" if uri == self.p.home
+        msg = ("SearXNG недоступен. Проверьте SearXNG в Control Center или запустите diyweb-search up" if uri == self.p.home
                else "Страница недоступна. Проверьте адрес, сеть, DoH и правила.")
         print(msg, file=sys.stderr)
         if not self.headless and web == self.web:
