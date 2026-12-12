@@ -13,10 +13,10 @@ def verify(step):
     sys.path.insert(0, str(exe.resolve().parent))
     from browser import Browser, GLib
     from network import Gateway
-    from config import Profile, xdg
+    from profiles import Catalog
     import studio
 
-    profile = Profile(xdg("CONFIG", ".config"))
+    profile = Catalog().load("personal")
     with Gateway(profile) as gateway:
         browser = Browser(profile, gateway)
         done = False

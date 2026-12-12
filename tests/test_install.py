@@ -150,3 +150,8 @@ sys.exit(int(os.environ.get("APP_FAIL", 0)))
         self.invoke("--no-search", fail=True)
         self.assertEqual(self.log.read_text().strip(), "sudo pacman -S --needed webkit2gtk-4.1")
         self.assertFalse(self.menu.exists())
+
+    def test_missing_media_packages(self):
+        self.stub("pacman", 'case "$2" in gst-plugins-good|gst-libav) exit 1 ;; esac')
+        self.invoke("--no-search", fail=True)
+        self.assertEqual(self.log.read_text().strip(), "sudo pacman -S --needed gst-plugins-good gst-libav")

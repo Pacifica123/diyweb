@@ -16,6 +16,7 @@ SRC = Path(__file__).resolve().parents[1]
 APP_FILES = (
     "diyweb", "searxng", "browser.py", "center.py", "config.py", "network.py",
     "panel.py", "prefs.py", "previews.py", "ui.py",
+    "profiles.py", "diagnostics.py", "manager.py", "shortcuts.py", "workspaces.py",
     "model.py", "studio.py", "defaults/composition.toml",
     "defaults/ui/layout.toml", "defaults/ui/behavior.toml", "defaults/ui/theme.css",
     "defaults/ui/keymap.toml", "defaults/ui/presets/Classic.toml", "defaults/ui/presets/Compact.toml",
@@ -57,7 +58,14 @@ def docker_ok():
 
 
 def search(app, deps):
-    cfg = xdg("CONFIG", ".config") / "diyweb/config.toml"
+    root = xdg("CONFIG", ".config") / "diyweb"
+    cfg = root / "config.toml"
+    if (root / "global.toml").is_file():
+        options = tomllib.loads((root / "global.toml").read_text(encoding="utf-8"))
+        uid = options.get("default", "personal")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", uid):
+            raise ValueError("Проверьте default в global.toml")
+        cfg = root / "profiles" / uid / "config.toml"
     base = tomllib.loads(cfg.read_text(encoding="utf-8"))["search"]["base"].rstrip("/")
     if base != LOCAL:
         print("Используется свой SearXNG. Локальный контейнер пропущен.")
@@ -216,6 +224,10 @@ def install(args):
             entry.write_text(desktop_text(exe), encoding="utf-8")
             if shutil.which("desktop-file-validate"):
                 run("desktop-file-validate", entry)
+            if args.log_dir is not None:
+                run(app / "diyweb", "--set-log-dir", args.log_dir)
+            elif args.no_logs:
+                run(app / "diyweb", "--logs", "off")
             run(app / "diyweb", "--doctor")
             if not args.no_search:
                 search(app, not args.no_deps)
@@ -235,6 +247,9 @@ def main():
     parser = argparse.ArgumentParser()
     for opt in ("deps", "search", "launch"):
         parser.add_argument("--no-" + opt, action="store_true")
+    logs = parser.add_mutually_exclusive_group()
+    logs.add_argument("--log-dir")
+    logs.add_argument("--no-logs", action="store_true")
     args = parser.parse_args()
     if not os.getuid():
         raise RuntimeError("Запуск от root не поддерживается.")

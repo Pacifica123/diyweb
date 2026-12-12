@@ -15,13 +15,13 @@ class BootTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.cfg_dir = Path(tmp.name) / "diyweb"
+        self.cfg_dir = Path(tmp.name) / "diyweb/profiles/personal"
         self.env = dict(os.environ, XDG_CONFIG_HOME=tmp.name)
 
     def cli(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(APP_BIN), *args],
-            cwd=self.cfg_dir.parent, env=self.env, check=True,
+            cwd=self.env["XDG_CONFIG_HOME"], env=self.env, check=True,
             text=True, capture_output=True, timeout=10,
         ).stdout.strip()
 

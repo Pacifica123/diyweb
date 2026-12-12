@@ -3,6 +3,7 @@ import re
 import tomllib
 
 from config import DEFAULTS
+from shortcuts import resolve
 from prefs import read_profile, save
 from studio import save_preset, relocate, ZONES, SECTIONS, parse, change, layout, read, store
 from ui import Gtk, Gdk, GLib, add, box, button, clear, icon, style, text, window
@@ -40,7 +41,7 @@ class Settings:
         except Exception:
             self.render(self.design(self.applied))
             raise
-        self.applied = docs.copy()
+        self.applied = read(self.folder)
 
 
 def combo(options, current, on_change):
@@ -100,6 +101,8 @@ class Center:
         row = add(root, box(False, 12))
         add(row, text("DIYWEB", "mark"))
         add(row, text("Control Center", "heading"), True)
+        if hasattr(settings.profile, "catalog"):
+            add(row, button("Профили", lambda: port.send("profiles")))
         add(row, button("Перечитать", self.reload))
         self.search = add(root, style(Gtk.SearchEntry(placeholder_text="Найти раздел или компонент"), "search"))
         self.search.connect("search-changed", self.filter)
@@ -542,7 +545,8 @@ class Center:
                 self.save_system()
             else:
                 self.cfg.apply(self.src, self.docs)
-                self.src = self.docs.copy()
+                self.src = self.cfg.applied.copy()
+                self.docs = self.src.copy()
                 self.previewing = False
                 self.message("UI сохранён. Изменения меню будут видны при новом открытии.")
         except Exception as exc:
@@ -551,7 +555,10 @@ class Center:
     def key(self, win, event):
         if event.keyval == Gdk.KEY_Escape:
             return self.hide()
-        if event.state & Gdk.ModifierType.CONTROL_MASK and event.keyval == Gdk.KEY_s:
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        mods = int(event.state & Gtk.accelerator_get_default_mod_mask())
+        if resolve({(Gdk.KEY_s, int(ctrl)): "save"}, Gdk.keyval_to_lower(event.keyval),
+                   mods, event.hardware_keycode, mods & ctrl, False):
             if self.apply_btn.get_sensitive():
                 self.apply()
             return True

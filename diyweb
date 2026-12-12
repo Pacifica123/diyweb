@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import os
 import sys
-from config import Profile, init, target, xdg
+from config import target
+from profiles import Catalog, instance, metadata, running
+from diagnostics import Log, directory, prepare, media_check
 
 
 def smoke(browser, uri):
@@ -33,6 +35,7 @@ def smoke(browser, uri):
                                 None, None, None, done, None)
 
     browser.web.connect("load-failed", error)
+    browser.web.connect("web-process-terminated", error)
     browser.web.connect("load-changed", ready)
     GLib.timeout_add_seconds(25, browser.quit)
     code = browser.run(uri)
@@ -41,7 +44,7 @@ def smoke(browser, uri):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DIYWEB 0.3 · WebKitGTK + SearXNG")
+    parser = argparse.ArgumentParser(description="DIYWEB 0.4 · WebKitGTK + SearXNG")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="создать недостающие файлы профиля")
     mode.add_argument("--doctor", action="store_true", help="проверить зависимости и профиль без сети")
@@ -50,19 +53,60 @@ def main():
     mode.add_argument("--smoke", action="store_true", help="проверить форму SearXNG через WebKitGTK")
     mode.add_argument("--reset-ui", action="store_true", help="архивировать UI и вернуть заводскую оболочку")
     parser.add_argument("--safe-mode", action="store_true", help="игнорировать UI и код из профиля")
+    parser.add_argument("--profile", metavar="ID", help="профиль для запуска и команд")
+    mode.add_argument("--profiles", action="store_true", help="отдельный менеджер профилей")
+    mode.add_argument("--list-profiles", action="store_true")
+    mode.add_argument("--create-profile", metavar="ID")
+    mode.add_argument("--default-profile", metavar="ID")
+    parser.add_argument("--name", help="название нового профиля")
+    parser.add_argument("--inherit", metavar="ID", default="factory", help="родитель UI при создании")
+    parser.add_argument("--preset", choices=["Classic", "Vertical", "Compact", "Zen"])
+    parser.add_argument("--persistent", action="store_true", help="сохранять данные сайтов нового профиля")
+    parser.add_argument("--log-dir", metavar="DIR", help="путь журнала на один запуск")
+    parser.add_argument("--no-logs", action="store_true", help="не писать журнал в этом запуске")
+    mode.add_argument("--set-log-dir", metavar="DIR", help="выбрать общий каталог журналов заранее")
+    mode.add_argument("--logs", choices=["on", "off"], help="включить или отключить журналы")
     parser.add_argument("address", nargs="*", help="адрес или поисковый запрос")
     args = parser.parse_args()
-    folder = xdg("CONFIG", ".config")
+    if not args.create_profile and (args.inherit != "factory" or args.name or args.preset or args.persistent):
+        parser.error("--inherit, --name, --preset и --persistent требуют --create-profile")
+    catalog = Catalog()
     import studio
+    if args.create_profile is not None:
+        print(catalog.create(args.create_profile, args.name, args.inherit, args.preset, args.persistent))
+        return 0
+    if args.default_profile is not None:
+        catalog.change(uid=args.default_profile)
+        return 0
+    if args.list_profiles:
+        for uid in catalog.ids():
+            try:
+                name, parent = metadata(catalog.folder(uid))
+                print("*" if uid == catalog.default() else "-", uid, name, "←", parent, "· окон", running(uid))
+            except (ValueError, KeyError, OSError):
+                print("!", uid, "проверьте profile.toml")
+        return 0
+    if args.profiles:
+        from manager import standalone
+        return standalone(catalog)
+    if args.set_log_dir is not None:
+        path = prepare(directory(args.set_log_dir))
+        catalog.change(directory=path, enabled=True)
+        print(path)
+        return 0
+    if args.logs:
+        catalog.change(enabled=args.logs == "on")
+        return 0
+    uid = args.profile if args.profile is not None else catalog.default()
+    folder = catalog.folder(uid)
     if args.reset_ui:
         print("Копия прежнего UI", studio.reset(folder))
         return 0
-    init(folder)
+    p = catalog.load(uid, safe=args.safe_mode)
     if args.init:
         studio.ensure(folder)
         print(folder)
         return 0
-    p = Profile(folder)
     if args.check is not None:
         print("BLOCK" if p.rules.denied(args.check) else "ALLOW")
         return 0
@@ -72,6 +116,16 @@ def main():
         records = asyncio.run(resolver.addresses(args.doh, 443))
         print("Адреса:", *records, "· запросов DoH:", resolver.stats["queries"])
         return 0
+    prefs = catalog.options().get("logging", {})
+    path = None
+    if not args.no_logs and prefs.get("enabled", True) is True:
+        try:
+            path = directory(args.log_dir or prefs.get("directory", ""))
+        except (ValueError, TypeError, RuntimeError):
+            print("Неверный каталог журналов. Запись отключена.", file=sys.stderr)
+    p.log = Log(path)
+    p.log.emit("doctor" if args.doctor else "start")
+    p.media = media_check(p.log, verbose=args.doctor)
     from browser import Browser, version, gi, Gtk
     import tomlkit
     import cairo
@@ -87,7 +141,9 @@ def main():
             print("Документы UI:", ", ".join(docs))
         except (ValueError, OSError) as exc:
             print("Проверьте UI или --reset-ui:", exc, file=sys.stderr)
-        print("Профиль:", folder)
+        print("Профиль:", p.name, "·", folder)
+        print("Данные:", "временные" if p.ephemeral else p.data_dir)
+        print("Журнал:", path or "отключён")
         print("Python", sys.version.split()[0], "· PyGObject", gi.__version__, "· dnspython", dns.__version__)
         print("WebKitGTK", ".".join(map(str, version())), "· GTK 3 · WebKit2 4.1")
         print("SearXNG:", p.home, "· DoH:", p.doh.hostname, p.ip)
@@ -99,15 +155,25 @@ def main():
     raw = " ".join(args.address).strip()
     settings = raw.lower() in ("diyweb://config", "diyweb://config/")
     uri = target(raw, p.home) if raw and not settings else None
-    with Gateway(p) as gateway:
-        browser = Browser(p, gateway, safe=args.safe_mode or args.smoke)
-        if args.smoke:
-            return smoke(browser, p.home)
-        if settings:
-            from gi.repository import GLib
-            GLib.idle_add(browser.show_center)
-        print("DIYWEB   Ctrl+L адрес   Ctrl+T вкладка   Ctrl+Tab смена   Ctrl+, настройки   Ctrl+Q выход")
-        return browser.run(uri)
+    try:
+        with instance(p), Gateway(p) as gateway:
+            return launch(args, p, gateway, uri, settings, Browser)
+    except Exception:
+        p.log.emit("error")
+        raise
+    finally:
+        p.log.emit("exit")
+
+
+def launch(args, p, gateway, uri, settings, Browser):
+    browser = Browser(p, gateway, safe=args.safe_mode or args.smoke)
+    if args.smoke:
+        return smoke(browser, p.home)
+    if settings:
+        from gi.repository import GLib
+        GLib.idle_add(browser.show_center)
+    print("DIYWEB   Ctrl+L адрес   Ctrl+T вкладка   Ctrl+Tab смена   Ctrl+, настройки   Ctrl+Q выход")
+    return browser.run(uri)
 
 
 if __name__ == "__main__":

@@ -6,13 +6,15 @@ deps=1
 for arg in "$@"; do
     case "$arg" in
         --no-deps) deps=0 ;;
-        --no-launch|--no-search) ;;
+        --no-launch|--no-search|--no-logs|--log-dir=*) ;;
         -h|--help)
-            echo "sh install.sh [--no-launch] [--no-search] [--no-deps]"
+            echo "sh install.sh [--no-launch] [--no-search] [--no-deps] [--log-dir=/путь | --no-logs]"
             echo "По умолчанию устанавливает или обновляет DIYWEB из текущего среза и открывает окно."
             echo "--no-launch  Не открывать окно после установки"
             echo "--no-search  Не проверять и не запускать локальный SearXNG"
             echo "--no-deps    Не устанавливать пакеты и не вызывать sudo"
+            echo "--log-dir=DIR  Задать общий каталог журналов до первой диагностики"
+            echo "--no-logs      Выключить журналы и сохранить выбор"
             exit 0 ;;
         *) echo "Неизвестный параметр $arg. См. sh install.sh --help" >&2; exit 2 ;;
     esac
@@ -24,7 +26,7 @@ fi
 if [ "$deps" = 1 ] && command -v pacman >/dev/null 2>&1; then
     # Keep package database and OS upgrade policy under the user's control.
     need=""
-    for pkg in python webkit2gtk-4.1 python-cairo python-tomlkit python-gobject python-dnspython gtk3 glib-networking ca-certificates openssl; do
+    for pkg in python webkit2gtk-4.1 python-cairo python-tomlkit python-gobject python-dnspython gtk3 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav glib-networking ca-certificates openssl; do
         if ! pacman -Q "$pkg" >/dev/null 2>&1; then
             need="$need $pkg"
         fi

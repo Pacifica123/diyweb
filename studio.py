@@ -1,6 +1,8 @@
 """Plain profile documents. No GUI imports, policy fields or executable presets."""
 from dataclasses import dataclass
 import hashlib
+import json
+from profiles import ancestors, inherited, write_atomic
 import os
 from pathlib import Path
 import re
@@ -25,13 +27,14 @@ def plain_dir(path):
     return path
 
 
-def ensure(folder):
+def ensure(folder, factory=False):
     ui = plain_dir(folder / "ui")
     plain_dir(ui / "presets")
     for name in ("components", "scripts"):
         if not os.path.lexists(folder / name):
             plain_dir(folder / name)
-    for name in ["composition.toml", *("ui/" + n for n in FILES),
+    files = FILES if factory or not inherited(folder) else ()
+    for name in ["composition.toml", *("ui/" + n for n in files),
                  *(f"ui/presets/{n}.toml" for n in PRESETS)]:
         try:
             with (folder / name).open("xb") as out:
@@ -49,21 +52,59 @@ def reset(folder):
             path = folder / name
             if os.path.lexists(path):
                 path.rename(backup / name)
-        ensure(folder)
+        manifest = folder / "profile.toml"
+        if os.path.lexists(manifest):
+            # Also break a cyclic or dangling UI parent. Keep the label if valid.
+            try:
+                from profiles import metadata
+                label = metadata(folder)[0]
+            except (OSError, ValueError, TypeError):
+                label = folder.name
+            manifest.rename(backup / manifest.name)
+            write_atomic(manifest, f'name = {json.dumps(label, ensure_ascii=False)}\nparent = "factory"\n')
+        ensure(folder, factory=True)
         return backup
 
 
+MERGE = ("layout.toml", "behavior.toml")
+
+
 def read(folder):
-    ui = folder / "ui"
-    if ui.is_symlink():
-        raise ValueError("ui — ссылка")
     docs = {}
-    for name in FILES:
-        path = ui / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"Нужен обычный файл {path}")
-        docs[name] = path.read_bytes().decode()
+    for layer in reversed(list(ancestors(folder))):
+        ui = layer / "ui"
+        if ui.is_symlink():
+            raise ValueError("ui — ссылка")
+        for name in FILES:
+            path = ui / name
+            if not os.path.lexists(path) and name in docs:
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Нужен обычный файл {path}")
+            src = path.read_bytes().decode()
+            if name in MERGE and name in docs:
+                local = tomllib.loads(src)
+                for key, val in tomllib.loads(docs[name]).items():
+                    if key not in local:
+                        src += f"\n{key} = {json.dumps(val, ensure_ascii=False)}\n"
+            docs[name] = src
     return docs
+
+
+def local_text(folder, name, src):
+    if name not in MERGE or not inherited(folder):
+        return src
+    import tomlkit
+    parent = list(ancestors(folder))[1]
+    base = tomllib.loads(read(parent)[name])
+    path = folder / "ui" / name
+    old = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    doc = tomlkit.parse(src)
+    # Preserve explicit pins even if the parent happens to have the same value.
+    for key in list(doc):
+        if key not in old and doc[key] == base.get(key):
+            del doc[key]
+    return tomlkit.dumps(doc)
 
 
 def store(folder, original, docs):
@@ -75,17 +116,24 @@ def store(folder, original, docs):
         ui, stage = folder / "ui", Path(tmp)
         names = [name for name in FILES if original[name] != docs[name]]
         for name in names:
-            (stage / name).write_bytes(docs[name].encode())
+            (stage / name).write_bytes(local_text(folder, name, docs[name]).encode())
             (stage / name).chmod(0o600)
-            os.link(ui / name, stage / (name + ".old"))
+            if (ui / name).exists():
+                os.link(ui / name, stage / (name + ".old"))
         done = []
         try:
+            if original != read(folder):
+                raise ValueError("Родитель изменён извне")
             for name in names:
                 os.replace(stage / name, ui / name)
                 done.append(name)
         except OSError:
             for name in reversed(done):
-                os.replace(stage / (name + ".old"), ui / name)
+                old = stage / (name + ".old")
+                if old.exists():
+                    os.replace(old, ui / name)
+                else:
+                    (ui / name).unlink()
             raise
 
 

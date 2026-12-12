@@ -6,10 +6,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from browser import Browser, GLib, WK
-from config import Profile, xdg, target
+from config import target
+from profiles import Catalog
 from network import Gateway
 
-p = Profile(xdg("CONFIG", ".config"))
+p = Catalog().load("personal")
 if p.home_host not in ("127.0.0.1", "::1"):
     raise SystemExit("Для этого теста нужен локальный SearXNG")
 passed = False

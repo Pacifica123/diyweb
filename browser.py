@@ -13,6 +13,7 @@ from config import DEFAULTS, checked_url, target, xdg
 from model import Registry, Port, State, Tab
 from panel import Shell, standard
 from previews import Previews
+from diagnostics import Log
 import studio
 
 
@@ -32,8 +33,11 @@ def context(profile, gateway):
     if profile.ephemeral:
         data = WK.WebsiteDataManager.new_ephemeral()
     else:
-        data = WK.WebsiteDataManager(base_data_directory=str(xdg("DATA", ".local/share") / "gtk"),
-                                     base_cache_directory=str(xdg("CACHE", ".cache") / "gtk"))
+        # Select persistent cookies before the first WebView exists.
+        data = WK.WebsiteDataManager(base_data_directory=str(profile.data_dir),
+                                     base_cache_directory=str(profile.cache_dir))
+        data.get_cookie_manager().set_persistent_storage(str(profile.data_dir / "cookies.sqlite"),
+                                                         WK.CookiePersistentStorage.SQLITE)
     proxy = WK.NetworkProxySettings.new(gateway.url, None)
     data.set_network_proxy_settings(WK.NetworkProxyMode.CUSTOM, proxy)
     ctx = WK.WebContext.new_with_website_data_manager(data)
@@ -46,6 +50,11 @@ def context(profile, gateway):
 class Browser:
     def __init__(self, profile, gateway, safe=False):
         self.p, self.gateway = profile, gateway
+        self.log = getattr(profile, "log", Log())
+        self.media = getattr(profile, "media", True)
+        self.profiles = None
+        self.dead = set()
+        self.last_uri = {}
         self.loop = GLib.MainLoop()
         self.exit_code = 0
         self.closed = deque(maxlen=8)
@@ -62,6 +71,7 @@ class Browser:
                 self.shell.win.destroy()
             self.previews.clear()
             self.warning = f"Ошибка UI · {exc} · загружены заводские настройки. См. --reset-ui"
+            self.log.emit("ui_fallback")
             print(self.warning, file=sys.stderr)
             self.bootstrap(True)
 
@@ -89,7 +99,7 @@ class Browser:
             "reopen": self.reopen, "next": partial(self.cycle, 1),
             "previous": partial(self.cycle, -1), "commit": self.commit, "cancel": self.cancel,
             "back": lambda: self.web.go_back(), "forward": lambda: self.web.go_forward(),
-            "reload": lambda: self.web.reload(), "home": lambda: self.load(self.p.home),
+            "reload": self.reload, "home": lambda: self.load(self.p.home),
             "navigate": self.navigate, "stop": self.stop, "quit": self.quit,
             "address": lambda: self.shell.focus(), "center": self.show_center,
             "stats": lambda: self.gateway.resolver.stats.copy(),
@@ -98,6 +108,8 @@ class Browser:
             "zoom.in": partial(self.zoom, .1), "zoom.out": partial(self.zoom, -.1),
             "zoom.reset": partial(self.zoom, 0)
         }
+        if hasattr(self.p, "catalog"):
+            actions["profiles"] = self.show_profiles
         actions.update({f"tab.{i}": partial(self.by_number, i) for i in range(1, 10)})
         self.port = Port(actions, self.snapshot)
         for name, fn in reg.actions.items():
@@ -106,6 +118,8 @@ class Browser:
             actions[name] = partial(fn, self.port)
         self.new_tab(load=False)
         self.shell = Shell(self.port, reg.widgets, self.pages)
+        if hasattr(self.p, "name"):
+            self.shell.profile_name = "  /  " + self.p.name
         self.apply_design(self.design)
 
     def apply_design(self, design):
@@ -121,21 +135,29 @@ class Browser:
         tabs = []
         for uid in self.manager.ids:
             web = self.views[uid]
-            uri = web.get_uri() or ""
+            uri = self.last_uri.get(uid, "") if uid in self.dead else web.get_uri() or ""
             title = web.get_title() or ("SearXNG" if uid in self.starts else "Новая вкладка")
             if uri and not web.get_title() and safe_link(uri):
                 title = urlsplit(uri).hostname
+            if uid in self.dead:
+                title = "Сбой страницы"
             tabs.append(Tab(uid, " ".join(title.split())[:160], uri))
         return State(tuple(tabs), self.manager.active, self.manager.selected, self.manager.sequence,
                      self.web.can_go_back(), self.web.can_go_forward())
 
     def changed(self, web, *_):
-        if web in self.views.values():
-            self.port.publish()
+        for uid, view in self.views.items():
+            if web == view:
+                # WebKit clears its URI before web-process-terminated is emitted.
+                if web.get_uri():
+                    self.last_uri[uid] = web.get_uri()
+                self.port.publish()
+                return
 
     def make_view(self, uid):
         settings = WK.Settings(enable_webrtc=False, enable_media_stream=False,
                                javascript_can_open_windows_automatically=False)
+        settings.set_enable_media(self.media)
         web = WK.WebView(web_context=self.ctx, settings=settings)
         web.set_zoom_level(self.p.zoom)
         web.set_background_color(Gdk.RGBA(.11, .14, .17, 1))
@@ -204,10 +226,20 @@ class Browser:
             else:
                 page.child_focus(Gtk.DirectionType.TAB_FORWARD)
         self.port.publish()
-        self.previews.schedule(self.web)
+        if self.manager.active not in self.dead:
+            self.previews.schedule(self.web)
+
+    def reload(self):
+        if self.manager.active in self.dead:
+            uri = self.last_uri.get(self.manager.active)
+            if safe_link(uri):
+                self.log.emit("page_retry")
+                self.load(uri)
+        else:
+            self.web.reload()
 
     def stop(self):
-        if self.shell.win.get_focus() == self.web:
+        if self.shell.win.get_focus() == self.web and self.manager.active not in self.dead:
             self.web.stop_loading()
         self.sync()
 
@@ -246,10 +278,10 @@ class Browser:
         if len(self.views) == 1:
             return self.quit()
         web = self.views[uid]
-        uri = web.get_uri()
+        uri = self.last_uri.pop(uid, None) or web.get_uri()
         if remember:
             data = None
-            if safe_link(uri):
+            if safe_link(uri) and uid not in self.dead:
                 try:
                     blob = web.get_session_state().serialize()
                     if blob.get_size() <= 1024 * 1024:
@@ -264,7 +296,9 @@ class Browser:
             self.starts.pop(uid).destroy()
         self.previews.drop(web)
         self.sync()
-        web.stop_loading()
+        if uid not in self.dead:
+            web.stop_loading()
+        self.dead.discard(uid)
         web.destroy()
 
     def reopen(self):
@@ -292,6 +326,12 @@ class Browser:
     def loaded(self, web, event):
         if event == WK.LoadEvent.STARTED:
             self.previews.drop(web)
+            for uid in tuple(self.dead):
+                if self.views.get(uid) == web:
+                    self.dead.remove(uid)
+                    if uid in self.starts:
+                        self.starts.pop(uid).destroy()
+                    self.sync(False)
         elif event == WK.LoadEvent.FINISHED:
             self.previews.schedule(web)
         self.changed(web)
@@ -301,16 +341,45 @@ class Browser:
         return True
 
     def crash(self, web, reason):
-        print("WebKit завершил процесс страницы:", reason, file=sys.stderr)
-        if len(self.views) == 1:
-            self.exit_code = 1
-        for uid, view in list(self.views.items()):
-            if view == web:
-                self.close_tab(uid, remember=False)
+        event = {1: "web_memory", 2: "web_killed"}.get(int(reason), "web_crash")
+        self.log.emit(event)
+        print("WebKit · процесс страницы остановлен ·", event, file=sys.stderr)
+        uid = next((key for key, view in self.views.items() if view == web), None)
+        if uid is None or uid in self.dead:
+            return
+        self.dead.add(uid)
+        self.previews.drop(web)
+        # WebKit is still unwinding this signal. Never destroy the view here.
+        GLib.idle_add(self.recovery, uid)
+
+    def recovery(self, uid):
+        if uid not in self.dead or uid not in self.views:
+            return
+        uri = self.last_uri.get(uid)
+        if uid in self.starts:
+            self.starts.pop(uid).destroy()
+        page = style(box(True, 12, 24), "start")
+        page.set_valign(Gtk.Align.CENTER)
+        page.set_halign(Gtk.Align.CENTER)
+        add(page, text("Процесс страницы остановлен", "heading"))
+        add(page, text("Остальные вкладки доступны. Автоповтор отключён.", "muted"))
+        if safe_link(uri):
+            retry = add(page, Gtk.Button(label="Загрузить заново"))
+            def retry_page(*_):
+                if uid in self.dead and uid == self.manager.active:
+                    self.reload()
+            retry.connect("clicked", retry_page)
+        close = add(page, Gtk.Button(label="Закрыть вкладку"))
+        close.connect("clicked", lambda *_: self.close_tab(uid))
+        self.starts[uid] = page
+        self.pages.add_named(page, "failed-" + str(uid))
+        page.show_all()
+        self.sync(False)
 
     def failed(self, web, event, uri, error):
         if error.matches(WK.network_error_quark(), WK.NetworkError.CANCELLED):
             return True
+        self.log.emit("load_failed")
         print("Ошибка загрузки. Проверьте сеть, фильтры или diyweb-search status.", file=sys.stderr)
         return False
 
@@ -335,6 +404,13 @@ class Browser:
             return True
         return False
 
+    def show_profiles(self):
+        from manager import Manager
+        if not self.profiles:
+            self.profiles = Manager(self.p.catalog, self.p, self.port, safe=self.safe)
+            self.profiles.win.set_transient_for(self.shell.win)
+        self.profiles.show()
+
     def show_center(self, section=None):
         if not self.center:
             self.center = self.center_factory(self.port, self.settings)
@@ -351,6 +427,7 @@ class Browser:
         def check_gateway():
             if self.gateway.thread.is_alive():
                 return True
+            self.log.emit("gateway_stopped")
             print("Локальный прокси остановлен, закрываю сеанс.", file=sys.stderr)
             self.exit_code = 1
             return self.quit()
@@ -358,6 +435,8 @@ class Browser:
         for sig in (signal.SIGINT, signal.SIGTERM):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.quit)
         self.initial(uri, self.manager.active)
+        if not self.media:
+            self.shell.notice("Медиа отключены · не найден autoaudiosink. Проверьте diyweb --doctor.")
         self.shell.win.show_all()
         self.sync()
         if self.warning:
@@ -366,5 +445,6 @@ class Browser:
             dialog.connect("response", lambda obj, *_: obj.destroy())
             dialog.show()
         self.loop.run()
-        self.web.stop_loading()
+        if self.manager.active not in self.dead:
+            self.web.stop_loading()
         return self.exit_code

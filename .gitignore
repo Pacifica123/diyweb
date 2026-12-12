@@ -11,3 +11,7 @@ __pycache__/
 /config.toml
 /block.txt
 /allow.txt
+/diywebLogs/
+/ui-backup-*/
+/contexts/
+/workspaces/

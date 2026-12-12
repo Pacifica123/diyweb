@@ -2,6 +2,7 @@
 from functools import partial
 
 from studio import ZONES
+from shortcuts import resolve
 from ui import Gtk, Gdk, GLib, add, box, button, clear, icon, listen, style, text, window, apply_style, provider
 
 
@@ -144,6 +145,7 @@ def event_pair(event):
 class Shell:
     def __init__(self, port, widgets, pages):
         self.port = port
+        self.profile_name = ""
         self.widgets = widgets
         self.win = window("DIYWEB", 1180)
         self.win.set_default_size(1180, 770)
@@ -153,6 +155,7 @@ class Shell:
         self.win.connect("focus-out-event", lambda *_: port.send("cancel"))
         root = box(True, 0)
         self.win.add(root)
+        self.root = root
         self.mounts = {}
         self.mounts["top"] = add(root, box(True, 0))
         mid = add(root, box(False, 0), True)
@@ -212,6 +215,11 @@ class Shell:
             add(mount, tree[zone])
             mount.show_all()
 
+    def notice(self, title):
+        row = add(self.root, box(False, 6, 6))
+        add(row, text(title, "error"), True)
+        add(row, icon("window-close", "Скрыть", row.destroy))
+
     def focus(self):
         obj = self.entry
         if obj is None:
@@ -223,13 +231,9 @@ class Shell:
 
     def key(self, win, event):
         key, mods = event_pair(event)
-        cmd = self.keys.get((key, mods))
-        if not cmd and mods & Gdk.ModifierType.CONTROL_MASK and event.group:
-            # Physical Latin key in group zero, e.g. Ctrl+Д on a Russian layout.
-            kmap = Gdk.Keymap.get_for_display(win.get_display())
-            ok, latin, *_ = kmap.translate_keyboard_state(event.hardware_keycode, event.state, 0)
-            if ok:
-                cmd = self.keys.get((Gdk.keyval_to_lower(latin), mods))
+        cmd = resolve(self.keys, key, mods, event.hardware_keycode,
+                      mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK),
+                      mods & Gdk.ModifierType.SHIFT_MASK)
         if self.port.snapshot().selected is not None:
             if key == Gdk.KEY_Escape:
                 self.port.send("cancel")
@@ -257,7 +261,7 @@ class Shell:
 
     def sync(self, state):
         active = next(t for t in state.tabs if t.id == state.active)
-        self.win.set_title(active.title + "  ·  DIYWEB")
+        self.win.set_title(active.title + "  ·  DIYWEB" + self.profile_name)
         sig = (state.sequence, state.selected)
         if self.signature == sig:
             return
